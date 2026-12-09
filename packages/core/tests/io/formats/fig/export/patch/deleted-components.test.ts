@@ -299,7 +299,7 @@ for (const reader of ['local', 'worker'] as const) {
         await started.promise
         const deletedId = layerNamed(graph, 'Obsolete').id
         graph.deleteNode(deletedId)
-        proceed.resolve()
+        proceed.resolve(undefined)
 
         const records = recordsOf(await exported)
         const definition = expectDefined(records.get(componentGuid(input, 'Obsolete')))
