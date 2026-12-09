@@ -324,6 +324,8 @@ export interface FigExportSetup {
 }
 
 export interface FigExportSetupOptions {
+  /** Deleted main component GUIDs that saved instances may still name. */
+  reservedGuids?: ReadonlySet<string>
   /** Saved identities on pages that may not be loaded; new variable IDs must not claim them. */
   archiveRecordIds?: readonly string[]
   /** The first local ID a new GUID may take, above every GUID the target archive holds. */
@@ -367,7 +369,7 @@ export async function prepareFigExport(
 
   const pages = graph.getPages(true)
   const nodeIdToGuid = new Map<string, GUID>()
-  const assignedGuidValues = new Set<string>()
+  const assignedGuidValues = new Set(options.reservedGuids)
   // No layer takes the document's GUID, which an imported "0:0" would, or an unread record's.
   assignedGuidValues.add(`${docGuid.sessionID}:${docGuid.localID}`)
   for (const {

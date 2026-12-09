@@ -171,6 +171,15 @@ export interface ArchiveBaseline {
   settings: SettingsSnapshot
 }
 
+/** Keeps the archive accounting on an export copy, including layers it loaded after the edit. */
+export function copyArchiveChanges(source: SceneGraph, target: SceneGraph): void {
+  const entry = changes.get(source)
+  if (!entry) return
+  const copy = structuredClone(entry)
+  for (const id of target.nodes.keys()) if (!source.nodes.has(id)) copy.loadedAfterEdits.add(id)
+  changes.set(target, copy)
+}
+
 export function archiveBaseline(graph: SceneGraph): ArchiveBaseline | undefined {
   const entry = changes.get(graph)
   if (!entry) return undefined

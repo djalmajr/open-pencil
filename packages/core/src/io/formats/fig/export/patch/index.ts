@@ -4,6 +4,7 @@ import {
   figCheckpointRecords,
   type FigArchiveRecordInfo,
   type FigRecordPatch,
+  type FigSessionCheckpoint,
   type FigUnreadVariable
 } from '@open-pencil/fig'
 import {
@@ -40,15 +41,17 @@ import {
   appendVariableNodeChanges,
   sequentialPositions
 } from '#core/io/formats/fig/export/variables'
+import { cloneSceneGraphForFigExport } from '#core/kiwi/fig/parse/transfer'
 import { figArchive, type FigArchiveAccess } from '#core/kiwi/fig/session/archive/access'
 import {
   archiveBaseline,
   archiveChanges,
-  type ArchiveChangeSummary
+  type ArchiveChangeSummary,
+  copyArchiveChanges
 } from '#core/kiwi/fig/session/archive/changes'
 import {
-  isReaderPagePending,
-  populateFigPage,
+  deletedComponentGuids,
+  populateReaderExport,
   readerCheckpoint
 } from '#core/kiwi/fig/session/document-state'
 
@@ -86,10 +89,10 @@ interface ArchiveRecords {
   keptUsedUnloaded?: ReadonlySet<string>
 }
 
-function archiveRecords(graph: SceneGraph): ArchiveRecords | null {
-  const checkpoint = readerCheckpoint(graph)
-  if (!checkpoint) return null
-  const byGuid = figCheckpointRecords(checkpoint)
+function archiveRecords(
+  checkpoint: FigSessionCheckpoint,
+  byGuid = figCheckpointRecords(checkpoint)
+): ArchiveRecords {
   return {
     byGuid,
     byNode: new Map([...byGuid].map(([guid, nodeId]) => [nodeId, guid])),
@@ -295,41 +298,17 @@ function planRecords(
 function editedComponents(
   graph: SceneGraph,
   changes: ArchiveChangeSummary,
-  archived: ArchiveRecords
+  archived: ArchiveRecords,
+  deletedGuids: ReadonlySet<string>
 ): string[] {
-  const components = new Set<string>()
+  // A pending use can cause the reader to keep a deleted main component on the internal page.
+  const components = new Set(deletedGuids)
   for (const id of changes.touched) {
     const component = enclosingComponent(graph, id)
     const guid = component ? archived.byNode.get(component.id) : undefined
     if (guid) components.add(guid)
   }
-  // A main component deleted since it loaded: pages not loaded yet may hold instances of it, and
-  // loading them builds it again on the internal page, as Figma keeps it for them.
-  for (const [sourceId, layerId] of readerCheckpoint(graph)?.componentIds ?? []) {
-    if (!graph.nodes.has(layerId)) components.add(sourceId)
-  }
   return [...components]
-}
-
-/**
- * Instances on pages not loaded yet still carry the overrides and sizes derived from their
- * components as saved. Loading those pages lets the edits reach them, and their records follow.
- */
-async function loadComponentUsePages(
-  graph: SceneGraph,
-  archive: FigArchiveAccess,
-  changes: ArchiveChangeSummary,
-  archived: ArchiveRecords
-): Promise<boolean> {
-  const components = editedComponents(graph, changes, archived)
-  if (components.length === 0) return false
-  let loaded = false
-  for (const pageGuid of await archive.componentPages(components)) {
-    const pageId = archived.byGuid.get(pageGuid)
-    if (pageId && isReaderPagePending(graph, pageId))
-      loaded = populateFigPage(graph, pageId) || loaded
-  }
-  return loaded
 }
 
 function writeRecords(
@@ -554,28 +533,46 @@ export function archiveImagesNamedForFigma(graph: SceneGraph): Promise<boolean> 
 export async function writePatchedFigFile(
   source: SceneGraph,
   runtime: FigNodeChangeExportRuntime,
-  options: FigFileExtrasOptions = {}
+  options: FigFileExtrasOptions = {},
+  deletedGuids = deletedComponentGuids(source)
 ): Promise<ReadableStream<Uint8Array> | null> {
   const archive = figArchive(source)
+  let checkpoint = readerCheckpoint(source)
+  const beforeLookup = archiveChanges(source)
+  if (!archive || !beforeLookup || !checkpoint) return null
+  let records = archiveRecords(checkpoint)
+  const components = editedComponents(source, beforeLookup, records, deletedGuids)
+  const usePages = components.length > 0 ? await archive.componentPages(components) : []
+  // Take the current state after the lookup: a worker or an editor may have changed it.
   const changes = archiveChanges(source)
-  const loaded = archiveRecords(source)
-  if (!archive || !changes || !loaded) return null
-  // Pages loaded for the components add their records, so the map is read again after them.
-  const records = (await loadComponentUsePages(source, archive, changes, loaded))
-    ? archiveRecords(source)
-    : loaded
-  if (!records) return null
-  const keptUsedUnloaded = await keptUsedOnUnloadedPages(source, {
+  checkpoint = readerCheckpoint(source)
+  if (!changes || !checkpoint) return null
+  records = archiveRecords(checkpoint)
+  let loaded = new Set(checkpoint.loadedPageIds)
+  const pending = new Set(usePages.filter((guid) => records.byGuid.has(guid) && !loaded.has(guid)))
+  let graph = source
+  if (pending.size > 0) {
+    // Loading those instances lets edits reach their records without publishing new layers.
+    graph = cloneSceneGraphForFigExport(source)
+    const expanded = populateReaderExport(source, graph, pending)
+    if (!expanded) return null
+    copyArchiveChanges(source, graph)
+    // Retain absent live associations for removals. A definition the reader kept for instances
+    // can take its original record back under a different layer ID on the internal page.
+    const byGuid = figCheckpointRecords(checkpoint)
+    for (const [guid, id] of figCheckpointRecords(expanded))
+      if (graph.nodes.has(id)) byGuid.set(guid, id)
+    records = archiveRecords(expanded, byGuid)
+    loaded = new Set(expanded.loadedPageIds)
+  }
+  const keptUsedUnloaded = await keptUsedOnUnloadedPages(graph, {
     guidOf: (layerId) => records.byNode.get(layerId),
     pagesUsing: (guids) => archive.componentPages(guids),
-    isUnloaded: (pageGuid) => {
-      const pageId = records.byGuid.get(pageGuid)
-      return pageId !== undefined && isReaderPagePending(source, pageId)
-    }
+    isUnloaded: (pageGuid) => records.byGuid.has(pageGuid) && !loaded.has(pageGuid)
   })
   const archived = { ...records, keptUsedUnloaded }
   const info = await archive.info()
-  const built = await buildPatch(source, runtime, info, changes, archived, options.withoutComments)
+  const built = await buildPatch(graph, runtime, info, changes, archived, options.withoutComments)
   if (!built) return null
   const extras = await figFileExtras(built.graph, built.images, built.imageNames, options)
   const archivedImages = new Set(info.imageHashes.map((hash) => `images/${hash}`))

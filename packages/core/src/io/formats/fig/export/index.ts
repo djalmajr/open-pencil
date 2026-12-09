@@ -26,8 +26,8 @@ import { figCompressionLevel } from '#core/io/formats/fig/compression'
 import { cloneSceneGraphForFigExport } from '#core/kiwi/fig/parse/transfer'
 import { figArchive } from '#core/kiwi/fig/session/archive/access'
 import {
+  deletedComponentGuids,
   hasPendingReaderPages,
-  populateFigInternalPages,
   populateReaderExport,
   readerCheckpoint
 } from '#core/kiwi/fig/session/document-state'
@@ -128,6 +128,7 @@ export async function exportFigFileStream(
   sourceGraph: SceneGraph,
   options: FigFileExtrasOptions = {}
 ): Promise<ReadableStream<Uint8Array>> {
+  const reservedGuids = deletedComponentGuids(sourceGraph)
   // An archive whose images Figma cannot read is written whole rather than reused.
   const reuseArchive = await archiveImagesNamedForFigma(sourceGraph)
   // The document's comments may be in the opened archive, and this write leaves them out.
@@ -137,7 +138,8 @@ export async function exportFigFileStream(
   const repairedLoops = (readerCheckpoint(sourceGraph)?.droppedRecordIds?.length ?? 0) > 0
   const originalArchive =
     reuseArchive && !dropsComments && !repairedLoops ? await originalFigArchive(sourceGraph) : null
-  if (originalArchive) {
+  // The worker may finish repairing a page while the archive request is in flight.
+  if (originalArchive && !readerCheckpoint(sourceGraph)?.droppedRecordIds?.length) {
     const reused = options.documentName
       ? renameFigArchive(originalArchive, options.documentName)
       : bytesStream(originalArchive)
@@ -150,8 +152,8 @@ export async function exportFigFileStream(
     sourceGraph,
     options.ck,
     async (runtime) =>
-      (patches ? await writePatchedFigFile(sourceGraph, runtime, options) : null) ??
-      writeFigFile(sourceGraph, runtime, options)
+      (patches ? await writePatchedFigFile(sourceGraph, runtime, options, reservedGuids) : null) ??
+      writeFigFile(sourceGraph, runtime, options, reservedGuids)
   )
 }
 
@@ -172,10 +174,10 @@ export async function exportFigFile(
 async function writeFigFile(
   sourceGraph: SceneGraph,
   runtime: FigNodeChangeExportRuntime,
-  options: FigFileExtrasOptions
+  options: FigFileExtrasOptions,
+  reservedGuids: ReadonlySet<string>
 ): Promise<ReadableStream<Uint8Array>> {
   await initCodec()
-  populateFigInternalPages(sourceGraph)
   // The export reads the document itself and writes nothing to it. Only pages still in the
   // archive need a copy, which they load into instead of the document.
   let graph = sourceGraph
@@ -187,6 +189,7 @@ async function writeFigFile(
   const archived = await figArchive(sourceGraph)?.info()
   const setup = await prepareFigExport(graph, runtime, {
     withoutComments: options.withoutComments,
+    reservedGuids,
     // Records read from the file keep their GUIDs, slot content among them, and new ones start
     // past every GUID the file holds.
     recordOwners: checkpoint && figCheckpointRecords(checkpoint),

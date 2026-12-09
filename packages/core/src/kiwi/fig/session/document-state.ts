@@ -1,10 +1,13 @@
 import {
   createFigDocumentSession,
+  figArchiveComponentUsePages,
   figCheckpointRecords,
   type FigSessionCheckpoint,
   type SavedVariant
 } from '@open-pencil/fig'
 import type { SceneGraph } from '@open-pencil/scene-graph'
+import { keepUsedMainComponents } from '@open-pencil/scene-graph/instances'
+import { cloneInstanceOverrideState } from '@open-pencil/scene-graph/instances/overrides'
 
 import { figArchive } from '#core/kiwi/fig/session/archive/access'
 import { readerSessionOptions, type FigReaderDiagnostic } from '#core/kiwi/fig/session/options'
@@ -91,6 +94,28 @@ export function readerCheckpoint(graph: SceneGraph): FigSessionCheckpoint | unde
   return state?.session?.checkpoint() ?? state?.checkpoint
 }
 
+/** Identifies deleted main components, whose archive GUIDs remain reserved for their uses. */
+export function deletedComponentGuids(
+  graph: SceneGraph,
+  checkpoint: FigSessionCheckpoint | undefined = readerCheckpoint(graph)
+): ReadonlySet<string> {
+  const deleted = new Set<string>()
+  for (const [guid, rootId] of checkpoint?.componentIds ?? []) {
+    const root = graph.getNode(rootId)
+    if (root?.type === 'COMPONENT' && (!root.source.id || root.source.id === guid)) continue
+    if (root)
+      throw new Error(`Missing resumed component ${guid}: its slot is occupied by ${rootId}`)
+    deleted.add(guid)
+  }
+  if (deleted.size === 0) return deleted
+  for (const { id, source } of graph.nodes.values()) {
+    const guid = deleted.has(id) ? id : source.id
+    if (guid && deleted.has(guid))
+      throw new Error(`Missing resumed component ${guid}: its GUID is already occupied by ${id}`)
+  }
+  return deleted
+}
+
 export function hasReaderSession(graph: SceneGraph): boolean {
   return states.has(graph)
 }
@@ -159,7 +184,8 @@ export function hasPendingReaderPages(graph: SceneGraph): boolean {
  */
 export function populateReaderExport(
   source: SceneGraph,
-  target: SceneGraph
+  target: SceneGraph,
+  pageGuids?: ReadonlySet<string>
 ): FigSessionCheckpoint | undefined {
   const state = states.get(source)
   if (!state || state.complete) return undefined
@@ -168,13 +194,51 @@ export function populateReaderExport(
   if (live?.pages.every((page) => live.loadedPageIds.has(page.id))) return undefined
   const checkpoint = live?.checkpoint() ?? state.checkpoint
   if (!checkpoint || !state.bytes) throw new Error('Missing reader checkpoint')
-  const session = createFigDocumentSession(state.bytes, readerSessionOptions(state.diagnostics), {
+  // A resumed load can fill in slot metadata and overrides on preexisting layers.
+  for (const node of target.nodes.values()) {
+    node.source = { ...node.source, fig: { ...node.source.fig } }
+    if (node.type === 'INSTANCE')
+      node.instanceOverrides = cloneInstanceOverrideState(node.instanceOverrides)
+  }
+  const bytes = state.bytes
+  const loaded = new Set(checkpoint.loadedPageIds)
+  const internalPages = new Set(
+    checkpoint.sources.flatMap(([guid, id]) =>
+      !loaded.has(guid) && (!pageGuids || pageGuids.has(guid)) && target.getNode(id)?.internalOnly
+        ? [guid]
+        : []
+    )
+  )
+  // The reader refuses to load an internal page with a missing dependency. Rebuild only the
+  // deleted definitions those selected internal pages use, then keep them on the internal page.
+  const restoreFirst = new Set<string>()
+  if (internalPages.size > 0) {
+    for (const guid of deletedComponentGuids(target, checkpoint))
+      if (figArchiveComponentUsePages(bytes, [guid]).some((page) => internalPages.has(page)))
+        restoreFirst.add(guid)
+  }
+  const resume =
+    restoreFirst.size === 0
+      ? checkpoint
+      : {
+          ...checkpoint,
+          sources: checkpoint.sources.filter(([guid]) => !restoreFirst.has(guid)),
+          componentIds: checkpoint.componentIds.filter(([guid]) => !restoreFirst.has(guid))
+        }
+  const session = createFigDocumentSession(bytes, readerSessionOptions([...state.diagnostics]), {
     graph: target,
-    checkpoint
+    checkpoint: resume
   })
-  // Export must include internal content too, not just the dependency closure needed
-  // for visible pages. Loading happens on the isolated target, never the live graph.
-  for (const page of session.pages) session.loadPage(page.id)
+  if (restoreFirst.size > 0 && !session.loadComponents([...restoreFirst]))
+    throw new Error('Missing resumed component for an internal page')
+  // A whole export includes internal content too. A patch reads only the selected use pages.
+  for (const page of session.pages)
+    if (!pageGuids || pageGuids.has(page.id)) session.loadPage(page.id)
+  if (restoreFirst.size > 0) {
+    const layerIds = [...restoreFirst].flatMap((guid) => session.layerOf(guid) ?? [])
+    const kept = keepUsedMainComponents(target, layerIds)
+    for (const id of layerIds) if (!kept.has(id)) target.deleteNode(id)
+  }
   return session.checkpoint()
 }
 
