@@ -19,7 +19,6 @@ import {
 } from '@open-pencil/core/io/formats/fig'
 import { parseFigBuffer, patchFigArchive, readStreamBytes } from '@open-pencil/fig'
 import { initCodec, type NodeChange } from '@open-pencil/kiwi/fig/codec'
-import { guidToString } from '@open-pencil/kiwi/fig/guid'
 import { SceneGraph } from '@open-pencil/scene-graph'
 import { cloneNodeProps } from '@open-pencil/scene-graph/copy'
 import { imageSize } from '@open-pencil/scene-graph/images'
@@ -37,6 +36,8 @@ import {
   populateFigInternalPages,
   readerCheckpoint
 } from '#core/kiwi/fig/session/document-state'
+
+import { deletedComponentFixture, expectDeletedComponentRecord } from './deleted-component-fixture'
 
 setDefaultTimeout(60_000)
 
@@ -261,37 +262,7 @@ describe('writing an edited document into its archive', () => {
       'same-internal-page'
     ] as const) {
       test(`keeps a deleted component off the visible pages: ${reader}, ${scenario}`, async () => {
-        await initCodec()
-        const source = new SceneGraph()
-        const [cover] = source.getPages()
-        const library =
-          scenario === 'same-internal-page'
-            ? source.createNode('CANVAS', source.rootId, {
-                name: 'Internal library',
-                internalOnly: true
-              })
-            : source.addPage('Library')
-        const uses = source.addPage('Uses')
-        const others = source.addPage('Other uses')
-        const card = source.createNode(
-          'COMPONENT',
-          scenario === 'same-internal-page' ? library.id : cover.id,
-          { name: 'Card' }
-        )
-        const obsolete = source.createNode('COMPONENT', library.id, { name: 'Obsolete' })
-        source.createNode('RECTANGLE', obsolete.id, { name: 'Obsolete body' })
-        source.createInstance(card.id, uses.id, { name: 'Card instance' })
-        source.createInstance(
-          obsolete.id,
-          scenario === 'unrelated-pending-page' ? others.id : uses.id,
-          { name: 'Obsolete instance' }
-        )
-        const input = await exportFigFile(source)
-        const original = recordsOf(input)
-        const obsoleteGuid = [...original].find(([, record]) => record.name === 'Obsolete')?.[0]
-        const bodyGuid = [...original].find(([, record]) => record.name === 'Obsolete body')?.[0]
-        const cardGuid = [...original].find(([, record]) => record.name === 'Card')?.[0]
-        if (!obsoleteGuid || !bodyGuid || !cardGuid) throw new Error('Missing component records')
+        const { input, obsoleteGuid, bodyGuid, cardGuid } = await deletedComponentFixture(scenario)
         const graph =
           reader === 'worker'
             ? await parseFigFileViaWorker(input.slice().buffer, { populate: 'first-page' })
@@ -319,20 +290,7 @@ describe('writing an edited document into its archive', () => {
           expect(records.get(cardGuid)?.name).toBe('Edited card')
           expect([...graph.nodes.keys()]).toEqual(before)
           expect(isReaderPagePending(graph, usePage.id)).toBe(scenario !== 'same-loaded-page')
-          if (scenario === 'same-loaded-page') {
-            // This is a hard graph delete, without another page load that recovers the definition.
-            expect(records.has(obsoleteGuid)).toBe(false)
-            expect(records.has(bodyGuid)).toBe(false)
-          } else {
-            const kept = expectDefined(records.get(obsoleteGuid))
-            const parent = expectDefined(kept.parentIndex?.guid)
-            const instance = expectDefined(
-              [...records.values()].find((record) => record.name === 'Obsolete instance')
-            )
-            expect(records.get(guidToString(parent))?.internalOnly).toBe(true)
-            expect(records.get(bodyGuid)?.parentIndex?.guid).toEqual(kept.guid)
-            expect(instance.symbolData?.symbolID).toEqual(kept.guid)
-          }
+          expectDeletedComponentRecord(scenario, records, obsoleteGuid, bodyGuid)
         } finally {
           releaseFigPopulationWorker(graph)
         }

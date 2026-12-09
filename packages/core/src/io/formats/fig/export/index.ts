@@ -34,7 +34,8 @@ import {
 import { originalFigArchive } from '#core/kiwi/fig/session/original-archive'
 
 import { compressFigCanvas } from './compress'
-import { archiveImagesNamedForFigma, writePatchedFigFile } from './patch'
+import { writePatchedFigFile } from './patch'
+import { archiveImagesNamedForFigma } from './patch/archive-images'
 import { withFigExportRuntime } from './runtime'
 import { exportSchema } from './schema'
 import {
@@ -128,7 +129,6 @@ export async function exportFigFileStream(
   sourceGraph: SceneGraph,
   options: FigFileExtrasOptions = {}
 ): Promise<ReadableStream<Uint8Array>> {
-  const reservedGuids = deletedComponentGuids(sourceGraph)
   // An archive whose images Figma cannot read is written whole rather than reused.
   const reuseArchive = await archiveImagesNamedForFigma(sourceGraph)
   // The document's comments may be in the opened archive, and this write leaves them out.
@@ -152,8 +152,8 @@ export async function exportFigFileStream(
     sourceGraph,
     options.ck,
     async (runtime) =>
-      (patches ? await writePatchedFigFile(sourceGraph, runtime, options, reservedGuids) : null) ??
-      writeFigFile(sourceGraph, runtime, options, reservedGuids)
+      (patches ? await writePatchedFigFile(sourceGraph, runtime, options) : null) ??
+      writeFigFile(sourceGraph, runtime, options)
   )
 }
 
@@ -174,8 +174,7 @@ export async function exportFigFile(
 async function writeFigFile(
   sourceGraph: SceneGraph,
   runtime: FigNodeChangeExportRuntime,
-  options: FigFileExtrasOptions,
-  reservedGuids: ReadonlySet<string>
+  options: FigFileExtrasOptions
 ): Promise<ReadableStream<Uint8Array>> {
   await initCodec()
   // The export reads the document itself and writes nothing to it. Only pages still in the
@@ -187,9 +186,10 @@ async function writeFigFile(
     checkpoint = populateReaderExport(sourceGraph, graph) ?? checkpoint
   }
   const archived = await figArchive(sourceGraph)?.info()
+  // Read after the waits above: a component deleted meanwhile keeps its GUID reserved.
   const setup = await prepareFigExport(graph, runtime, {
     withoutComments: options.withoutComments,
-    reservedGuids,
+    reservedGuids: deletedComponentGuids(sourceGraph),
     // Records read from the file keep their GUIDs, slot content among them, and new ones start
     // past every GUID the file holds.
     recordOwners: checkpoint && figCheckpointRecords(checkpoint),

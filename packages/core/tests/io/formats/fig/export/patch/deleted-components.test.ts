@@ -13,16 +13,22 @@ import { EMPTY_EXPORT_RUNTIME } from '@open-pencil/fig/node-change'
 import { SceneGraph, type SceneNode } from '@open-pencil/scene-graph'
 import { computeImageHash } from '@open-pencil/scene-graph/images'
 import { ownsSlotContent, slotPropertyId } from '@open-pencil/scene-graph/slots'
+import { createDeferred } from '@open-pencil/std/async'
 import { expectDefined } from '@open-pencil/test-support/assert'
 
-import { archiveImagesNamedForFigma, writePatchedFigFile } from '#core/io/formats/fig/export/patch'
+import { writePatchedFigFile } from '#core/io/formats/fig/export/patch'
+import { archiveImagesNamedForFigma } from '#core/io/formats/fig/export/patch/archive-images'
 import { parseFigFileViaWorker } from '#core/io/formats/fig/read'
 import {
   createFigPopulationWorker,
   releaseFigPopulationWorker,
   stopFigReaderWorker
 } from '#core/kiwi/fig/population/client'
-import { releaseFigArchive } from '#core/kiwi/fig/session/archive/access'
+import {
+  figArchive,
+  registerFigArchive,
+  releaseFigArchive
+} from '#core/kiwi/fig/session/archive/access'
 import {
   hasPendingReaderPages,
   isReaderPagePending,
@@ -252,6 +258,62 @@ for (const reader of ['local', 'worker'] as const) {
         expect(graph.getNode(deletedId)).toBeUndefined()
         expect(graph.getNode(guid)?.type).toBe('RECTANGLE')
         expect(isReaderPagePending(graph, usedPage.id)).toBe(location !== 'loaded-use')
+      })
+    }
+  )
+}
+
+for (const reader of ['local', 'worker'] as const) {
+  test.each(['archive-info', 'component-pages'] as const)(
+    `keeps a main component deleted while the save reads the archive: ${reader}, %s`,
+    async (during) => {
+      const input = await fixture({ unrelated: true })
+      await withReader(reader, input, async (graph, populate) => {
+        expect(await populate(pageNamed(graph, 'Library').id)).toBe(true)
+        const otherUses = pageNamed(graph, 'Other uses')
+        expect(isReaderPagePending(graph, otherUses.id)).toBe(true)
+        // An edit in a component makes the save look up the pages its uses are on.
+        graph.updateNode(layerNamed(graph, 'Card').id, { name: 'Edited card' })
+        const archive = expectDefined(figArchive(graph))
+        const started = createDeferred<undefined>()
+        const proceed = createDeferred<undefined>()
+        let first = true
+        const pause = async () => {
+          if (!first) return
+          first = false
+          started.resolve(undefined)
+          await proceed.promise
+        }
+        registerFigArchive(graph, {
+          ...archive,
+          info: async () => {
+            if (during === 'archive-info') await pause()
+            return archive.info()
+          },
+          componentPages: async (ids) => {
+            if (during === 'component-pages') await pause()
+            return archive.componentPages(ids)
+          }
+        })
+        const exported = exportFigFile(graph)
+        await started.promise
+        const deletedId = layerNamed(graph, 'Obsolete').id
+        graph.deleteNode(deletedId)
+        proceed.resolve()
+
+        const records = recordsOf(await exported)
+        const definition = expectDefined(records.get(componentGuid(input, 'Obsolete')))
+        const internal = expectDefined(
+          [...records.values()].find((record) => record.type === 'CANVAS' && record.internalOnly)
+        )
+        expect(definition.type).toBe('SYMBOL')
+        expect(definition.parentIndex?.guid).toEqual(internal.guid)
+        const instance = expectDefined(
+          [...records.values()].find((record) => record.name === 'Obsolete instance')
+        )
+        expect(instance.symbolData?.symbolID).toEqual(definition.guid)
+        expect(graph.getNode(deletedId)).toBeUndefined()
+        expect(isReaderPagePending(graph, otherUses.id)).toBe(true)
       })
     }
   )

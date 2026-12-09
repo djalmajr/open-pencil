@@ -81,10 +81,11 @@ export async function pendingReaderPageOfNode(
   nodeId: string
 ): Promise<string | null> {
   const archive = figArchive(graph)
-  const checkpoint = readerCheckpoint(graph)
-  if (!archive || !checkpoint || states.get(graph)?.complete) return null
+  if (!archive || !readerCheckpoint(graph) || states.get(graph)?.complete) return null
   const [pageGuid] = await archive.recordPages([nodeId])
-  const pageId = pageGuid ? figCheckpointRecords(checkpoint).get(pageGuid) : undefined
+  // Read again after the wait: a page load meanwhile may have changed where the record is.
+  const checkpoint = readerCheckpoint(graph)
+  const pageId = pageGuid && checkpoint ? figCheckpointRecords(checkpoint).get(pageGuid) : undefined
   return pageId && isReaderPagePending(graph, pageId) ? pageId : null
 }
 
@@ -194,52 +195,89 @@ export function populateReaderExport(
   if (live?.pages.every((page) => live.loadedPageIds.has(page.id))) return undefined
   const checkpoint = live?.checkpoint() ?? state.checkpoint
   if (!checkpoint || !state.bytes) throw new Error('Missing reader checkpoint')
-  // A resumed load can fill in slot metadata and overrides on preexisting layers.
-  for (const node of target.nodes.values()) {
-    node.source = { ...node.source, fig: { ...node.source.fig } }
-    if (node.type === 'INSTANCE')
-      node.instanceOverrides = cloneInstanceOverrideState(node.instanceOverrides)
-  }
+  prepareResumedLayers(target)
   const bytes = state.bytes
   const loaded = new Set(checkpoint.loadedPageIds)
-  const internalPages = new Set(
-    checkpoint.sources.flatMap(([guid, id]) =>
-      !loaded.has(guid) && (!pageGuids || pageGuids.has(guid)) && target.getNode(id)?.internalOnly
-        ? [guid]
-        : []
-    )
-  )
+  const internalPages = internalPageGuids(checkpoint, loaded, target, pageGuids)
   // The reader refuses to load an internal page with a missing dependency. Rebuild only the
   // deleted definitions those selected internal pages use, then keep them on the internal page.
-  const restoreFirst = new Set<string>()
-  if (internalPages.size > 0) {
-    for (const guid of deletedComponentGuids(target, checkpoint))
-      if (figArchiveComponentUsePages(bytes, [guid]).some((page) => internalPages.has(page)))
-        restoreFirst.add(guid)
-  }
-  const resume =
-    restoreFirst.size === 0
-      ? checkpoint
-      : {
-          ...checkpoint,
-          sources: checkpoint.sources.filter(([guid]) => !restoreFirst.has(guid)),
-          componentIds: checkpoint.componentIds.filter(([guid]) => !restoreFirst.has(guid))
-        }
+  const restoreFirst = restoreFirstGuids(bytes, target, checkpoint, internalPages)
   const session = createFigDocumentSession(bytes, readerSessionOptions([...state.diagnostics]), {
     graph: target,
-    checkpoint: resume
+    checkpoint: resumeCheckpoint(checkpoint, restoreFirst)
   })
   if (restoreFirst.size > 0 && !session.loadComponents([...restoreFirst]))
     throw new Error('Missing resumed component for an internal page')
   // A whole export includes internal content too. A patch reads only the selected use pages.
   for (const page of session.pages)
     if (!pageGuids || pageGuids.has(page.id)) session.loadPage(page.id)
-  if (restoreFirst.size > 0) {
-    const layerIds = [...restoreFirst].flatMap((guid) => session.layerOf(guid) ?? [])
-    const kept = keepUsedMainComponents(target, layerIds)
-    for (const id of layerIds) if (!kept.has(id)) target.deleteNode(id)
-  }
+  keepRestoredComponents(target, session, restoreFirst)
   return session.checkpoint()
+}
+
+/** A resumed load can fill in slot metadata and overrides on preexisting layers. */
+function prepareResumedLayers(target: SceneGraph): void {
+  for (const node of target.nodes.values()) {
+    node.source = { ...node.source, fig: { ...node.source.fig } }
+    if (node.type === 'INSTANCE')
+      node.instanceOverrides = cloneInstanceOverrideState(node.instanceOverrides)
+  }
+}
+
+/** The pages an export selects that hold internal content and are not loaded yet. */
+function internalPageGuids(
+  checkpoint: FigSessionCheckpoint,
+  loaded: ReadonlySet<string>,
+  target: SceneGraph,
+  pageGuids?: ReadonlySet<string>
+): Set<string> {
+  return new Set(
+    checkpoint.sources.flatMap(([guid, id]) =>
+      !loaded.has(guid) && (!pageGuids || pageGuids.has(guid)) && target.getNode(id)?.internalOnly
+        ? [guid]
+        : []
+    )
+  )
+}
+
+/** Deleted definitions the selected internal pages use, which the reader must rebuild first. */
+function restoreFirstGuids(
+  bytes: ArrayBuffer,
+  target: SceneGraph,
+  checkpoint: FigSessionCheckpoint,
+  internalPages: ReadonlySet<string>
+): Set<string> {
+  const restoreFirst = new Set<string>()
+  if (internalPages.size === 0) return restoreFirst
+  for (const guid of deletedComponentGuids(target, checkpoint))
+    if (figArchiveComponentUsePages(bytes, [guid]).some((page) => internalPages.has(page)))
+      restoreFirst.add(guid)
+  return restoreFirst
+}
+
+/** The checkpoint without the definitions rebuilt first, which the reader builds again. */
+function resumeCheckpoint(
+  checkpoint: FigSessionCheckpoint,
+  restoreFirst: ReadonlySet<string>
+): FigSessionCheckpoint {
+  if (restoreFirst.size === 0) return checkpoint
+  return {
+    ...checkpoint,
+    sources: checkpoint.sources.filter(([guid]) => !restoreFirst.has(guid)),
+    componentIds: checkpoint.componentIds.filter(([guid]) => !restoreFirst.has(guid))
+  }
+}
+
+/** Keeps a rebuilt definition only while an instance uses it, on the internal page. */
+function keepRestoredComponents(
+  target: SceneGraph,
+  session: ReturnType<typeof createFigDocumentSession>,
+  restoreFirst: ReadonlySet<string>
+): void {
+  if (restoreFirst.size === 0) return
+  const layerIds = [...restoreFirst].flatMap((guid) => session.layerOf(guid) ?? [])
+  const kept = keepUsedMainComponents(target, layerIds)
+  for (const id of layerIds) if (!kept.has(id)) target.deleteNode(id)
 }
 
 export function updateReaderRecovery(graph: SceneGraph, checkpoint: FigSessionCheckpoint): void {

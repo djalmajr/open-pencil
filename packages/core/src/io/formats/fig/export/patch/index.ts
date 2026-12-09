@@ -15,7 +15,6 @@ import {
 } from '@open-pencil/fig/node-change'
 import { guidToString, stringToGuid } from '@open-pencil/kiwi/fig/guid'
 import type { SceneGraph, SceneNode } from '@open-pencil/scene-graph'
-import { computeImageHash } from '@open-pencil/scene-graph/images'
 import { hasMotion } from '@open-pencil/scene-graph/motion'
 import { siblingOrderKeys } from '@open-pencil/scene-graph/order-keys'
 import type { GUID } from '@open-pencil/scene-graph/primitives'
@@ -294,21 +293,34 @@ function planRecords(
   return { records, orderKeys, removed, replaceVariables }
 }
 
-/** Components holding edited layers, by archive GUID, for finding the pages that use them. */
-function editedComponents(
-  graph: SceneGraph,
-  changes: ArchiveChangeSummary,
-  archived: ArchiveRecords,
-  deletedGuids: ReadonlySet<string>
-): string[] {
-  // A pending use can cause the reader to keep a deleted main component on the internal page.
-  const components = new Set(deletedGuids)
-  for (const id of changes.touched) {
-    const component = enclosingComponent(graph, id)
-    const guid = component ? archived.byNode.get(component.id) : undefined
-    if (guid) components.add(guid)
+/**
+ * The pages whose instances use the components this save writes: the deleted main components
+ * (a pending use can make the reader keep one on the internal page) and the components the
+ * edits touched. The document is read again after each lookup, since an edit or a page load
+ * changes it while the archive answers; a component found then is looked up too.
+ */
+async function componentUsePages(
+  source: SceneGraph,
+  archive: FigArchiveAccess
+): Promise<{ pages: Set<string>; components: Set<string> }> {
+  const asked = new Set<string>()
+  const pages = new Set<string>()
+  for (;;) {
+    const changes = archiveChanges(source)
+    const checkpoint = readerCheckpoint(source)
+    if (!changes || !checkpoint) return { pages, components: new Set() }
+    const archived = archiveRecords(checkpoint)
+    const components = new Set(deletedComponentGuids(source, checkpoint))
+    for (const id of changes.touched) {
+      const component = enclosingComponent(source, id)
+      const guid = component ? archived.byNode.get(component.id) : undefined
+      if (guid) components.add(guid)
+    }
+    const missing = [...components].filter((guid) => !asked.has(guid))
+    if (missing.length === 0) return { pages, components }
+    for (const guid of missing) asked.add(guid)
+    for (const guid of await archive.componentPages(missing)) pages.add(guid)
   }
-  return [...components]
 }
 
 function writeRecords(
@@ -450,7 +462,6 @@ async function buildPatch(
 } | null> {
   // Serializing reads the document and writes nothing to it, so the records come from it directly.
   const graph = source
-  const plan = planRecords(graph, changes, archived)
   // One table for this write and the archive copy's, so the same geometry has one index in both.
   const blobs = new FigBlobTable(Array.from({ length: info.blobCount }, () => new Uint8Array(0)))
   const setup = await prepareFigExport(graph, runtime, {
@@ -462,6 +473,8 @@ async function buildPatch(
     unreadVariables: info.unreadVariables,
     withoutComments
   })
+  // After the last wait: the plan reads the document as it is now.
+  const plan = planRecords(graph, changes, archived)
   const records = writeRecords(setup, plan, new Set(info.recordIds))
   if (!records) return null
   // The document's own fields, its plugin data among them, are written on the document record,
@@ -498,58 +511,28 @@ async function buildPatch(
   return { graph, images, imageNames, patch: { ...content, removed, replaceVariables } }
 }
 
-const archiveImagesChecked = new WeakMap<FigArchiveAccess, Promise<boolean>>()
-
-/**
- * Whether every image the archive `graph` was opened from holds is stored under the SHA-1 of its
- * bytes, the only name Figma reads. Archives OpenPencil wrote before image names were SHA-1 are
- * not, and records a save leaves untouched point at those names, so such a document is written
- * whole, which names every image as Figma needs, instead of reusing its archive. The archive
- * does not change, so it is checked once; a document with no archive has nothing to check.
- */
-export function archiveImagesNamedForFigma(graph: SceneGraph): Promise<boolean> {
-  const archive = figArchive(graph)
-  if (!archive) return Promise.resolve(true)
-  let checked = archiveImagesChecked.get(archive)
-  if (!checked) {
-    checked = archive.info().then(({ imageHashes }) =>
-      imageHashes.every((name) => {
-        const bytes = graph.images.get(name)
-        return !bytes || computeImageHash(bytes) === name
-      })
-    )
-    archiveImagesChecked.set(archive, checked)
-  }
-  return checked
-}
-
 /**
  * Write a document opened from a `.fig` as that archive with only its changed records
- * rewritten. The main thread serializes what changed; merging and compressing the rest happen
- * where the archive is held, the reader's worker in the browser. Null when the document did
- * not come from an archive, or changed in a way this path does not write. The archive streams
- * from where it is held, its unchanged images never copied into the page.
+ * rewritten. Null when the document did not come from an archive, or changed in a way this
+ * path does not write. The archive streams from where it is held, images never copied.
  */
 export async function writePatchedFigFile(
   source: SceneGraph,
   runtime: FigNodeChangeExportRuntime,
-  options: FigFileExtrasOptions = {},
-  deletedGuids = deletedComponentGuids(source)
+  options: FigFileExtrasOptions = {}
 ): Promise<ReadableStream<Uint8Array> | null> {
   const archive = figArchive(source)
-  let checkpoint = readerCheckpoint(source)
-  const beforeLookup = archiveChanges(source)
-  if (!archive || !beforeLookup || !checkpoint) return null
-  let records = archiveRecords(checkpoint)
-  const components = editedComponents(source, beforeLookup, records, deletedGuids)
-  const usePages = components.length > 0 ? await archive.componentPages(components) : []
+  if (!archive || !archiveChanges(source) || !readerCheckpoint(source)) return null
+  const selected = await componentUsePages(source, archive)
   // Take the current state after the lookup: a worker or an editor may have changed it.
   const changes = archiveChanges(source)
-  checkpoint = readerCheckpoint(source)
+  const checkpoint = readerCheckpoint(source)
   if (!changes || !checkpoint) return null
-  records = archiveRecords(checkpoint)
+  let records = archiveRecords(checkpoint)
   let loaded = new Set(checkpoint.loadedPageIds)
-  const pending = new Set(usePages.filter((guid) => records.byGuid.has(guid) && !loaded.has(guid)))
+  const pending = new Set(
+    [...selected.pages].filter((guid) => records.byGuid.has(guid) && !loaded.has(guid))
+  )
   let graph = source
   if (pending.size > 0) {
     // Loading those instances lets edits reach their records without publishing new layers.
@@ -572,7 +555,19 @@ export async function writePatchedFigFile(
   })
   const archived = { ...records, keptUsedUnloaded }
   const info = await archive.info()
-  const built = await buildPatch(graph, runtime, info, changes, archived, options.withoutComments)
+  // A component deleted after the selection leaves its instances unkept: write the file whole.
+  if ([...deletedComponentGuids(source)].some((guid) => !selected.components.has(guid))) return null
+  // Read the change summary once more: variables or settings edited after the lookup still
+  // write their records in the plan below.
+  const latestChanges = archiveChanges(source) ?? changes
+  const built = await buildPatch(
+    graph,
+    runtime,
+    info,
+    latestChanges,
+    archived,
+    options.withoutComments
+  )
   if (!built) return null
   const extras = await figFileExtras(built.graph, built.images, built.imageNames, options)
   const archivedImages = new Set(info.imageHashes.map((hash) => `images/${hash}`))
