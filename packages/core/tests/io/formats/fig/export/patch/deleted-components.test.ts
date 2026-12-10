@@ -319,6 +319,61 @@ for (const reader of ['local', 'worker'] as const) {
   )
 }
 
+for (const reader of ['local', 'worker'] as const) {
+  test(`gives up the patch when a main component is deleted after the save's selection: ${reader}`, async () => {
+    const input = await fixture({ unrelated: true })
+    await withReader(reader, input, async (graph, populate) => {
+      expect(await populate(pageNamed(graph, 'Library').id)).toBe(true)
+      const otherUses = pageNamed(graph, 'Other uses')
+      expect(isReaderPagePending(graph, otherUses.id)).toBe(true)
+      // An edit in a component makes the save look up the pages its uses are on.
+      graph.updateNode(layerNamed(graph, 'Card').id, { name: 'Edited card' })
+      const archive = expectDefined(figArchive(graph))
+      const started = createDeferred<undefined>()
+      const proceed = createDeferred<undefined>()
+      // The export's first info() checks the archive's images, before the save starts. The
+      // next info() is the patch's own, read after componentUsePages settled selected.components
+      // and selected.pages, so a component deleted while paused there is missing from them.
+      let selectionAsked = false
+      let paused = false
+      registerFigArchive(graph, {
+        ...archive,
+        info: async () => {
+          if (selectionAsked && !paused) {
+            paused = true
+            started.resolve(undefined)
+            await proceed.promise
+          }
+          return archive.info()
+        },
+        componentPages: async (ids) => {
+          selectionAsked = true
+          return archive.componentPages(ids)
+        }
+      })
+      const exported = exportFigFile(graph)
+      await started.promise
+      const deletedId = layerNamed(graph, 'Obsolete').id
+      graph.deleteNode(deletedId)
+      proceed.resolve(undefined)
+
+      const records = recordsOf(await exported)
+      const definition = expectDefined(records.get(componentGuid(input, 'Obsolete')))
+      const internal = expectDefined(
+        [...records.values()].find((record) => record.type === 'CANVAS' && record.internalOnly)
+      )
+      expect(definition.type).toBe('SYMBOL')
+      expect(definition.parentIndex?.guid).toEqual(internal.guid)
+      const instance = expectDefined(
+        [...records.values()].find((record) => record.name === 'Obsolete instance')
+      )
+      expect(instance.symbolData?.symbolID).toEqual(definition.guid)
+      expect(graph.getNode(deletedId)).toBeUndefined()
+      expect(isReaderPagePending(graph, otherUses.id)).toBe(true)
+    })
+  })
+}
+
 test('a full export keeps a deleted component GUID out of new variable records', async () => {
   const source = new SceneGraph()
   const library = source.addPage('Library')
